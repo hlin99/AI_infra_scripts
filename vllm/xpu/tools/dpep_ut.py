@@ -2,20 +2,37 @@
 
 RESULT (4 containers, 1 BMG card + 1 CX7 port each, oneCCL/OFI tcp):
 
-  The ragged collectives are NOT the problem. What breaks is creating a new
-  oneCCL communicator *after* other communicators are already carrying traffic,
-  and then immediately driving a collective on it. See `late_pg`: it hangs at
-  the 6th-10th communicator, reproducibly. Meanwhile `pg_count` builds 40
-  communicators up front, drives ragged collectives on every one of them, and
-  passes. The difference is purely the interleaving of new_group() with live
-  traffic.
+  The ragged collectives are NOT the problem. What this UT does reproduce is a
+  distinct oneCCL defect: every communicator that performs a scale-out
+  all_reduce grabs its own device-side staging buffer, 1 GiB by default
+  (CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE=1073741824). Enough communicators and the
+  card runs dry:
 
-  That is exactly vLLM's shape. The all2all manager behind
-  MoEPrepareAndFinalizeNaiveDPEPModular is lazily constructed on the first
-  forward pass, so the ep communicator comes up while world/tp/dp are already
-  exchanging data -- and DP+EP hangs in profile_run. Pure TP builds everything
-  during init and never adds a communicator later, which is why TP4 and TP4+EP4
-  run fine over the same fabric.
+      oneCCL: comm.cpp:896 get_scaleout_device_buf: EXCEPTION:
+              malloc scaleout_device_buf failed
+
+    ar_many  NUM_GROUPS=40   N communicators, all_reduce only    FAIL @ 30
+    ag_many  NUM_GROUPS=40   N communicators, all_gather only    PASS
+    ar_many + CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE=8388608          PASS
+
+  CAUTION -- an earlier version of this file blamed the *timing* of communicator
+  creation, based on `late_pg` failing while `pg_count` passed. Those two stages
+  differed in two ways, not one: late_pg also did an all_reduce. Controlled
+  ablation reversed the conclusion:
+
+    pg_count       pre-built groups, no all_reduce      PASS
+    late_pg        interleaved groups, all_reduce       FAIL @ 6-10
+    late_pg_noar   interleaved groups, no all_reduce    PASS      <-- timing is fine
+    pg_count_ar    pre-built groups, all_reduce         FAIL @ 11 <-- all_reduce is it
+
+  Creation timing is irrelevant. The varying failure index (6 / 11 / 30) just
+  tracks how much other memory each stage holds, which is what you'd expect from
+  exhaustion rather than a broken API.
+
+  This does NOT yet explain the vLLM hang. With the buffer capped at 128 MiB,
+  DP4+EP4 still hangs in profile_run with dmesg reporting
+  `Engine reset: engine_class=ccs` -- a stuck kernel, not an allocation failure.
+  Symptoms differ; the UT has not reproduced vLLM's failure mode yet.
 
   Ruled out along the way, each with a passing stage:
     - ragged all_gather / reduce_scatter, incl. 0-token ranks   (moe_loop)
@@ -24,6 +41,7 @@ RESULT (4 containers, 1 BMG card + 1 CX7 port each, oneCCL/OFI tcp):
     - alternating two or three communicators per iteration      (alt_*, single_pg)
     - dense all-reduce interleaved with ragged collectives      (dense_moe)
     - up to 40 live communicators, all of them active           (pg_count)
+    - creating communicators while others carry traffic         (late_pg_noar)
 
   NOTE: `fi_cq_readerr: err: 265` (FI_ETRUNC) appears in oneCCL's log on runs
   that complete cleanly. It is noise. Judge a run by the `FAIL <stage>` line,
@@ -96,7 +114,7 @@ REPEATS = int(os.environ.get("REPEATS", 1))
 NUM_GROUPS = int(os.environ.get("NUM_GROUPS", 8))
 STAGES = os.environ.get(
     "STAGES",
-    "cpu_ar,dev_ar,ag_even,rs_even,ag_list,rs_list,ag_ragged,rs_ragged,moe_loop,sub_ar,sub_ag_even,sub_ag_ragged,sub_rs_ragged,multi_pg,alt_default_sub,alt_sub_sub,single_pg,pg_count,late_pg,dense_moe",
+    "cpu_ar,dev_ar,ag_even,rs_even,ag_list,rs_list,ag_ragged,rs_ragged,moe_loop,sub_ar,sub_ag_even,sub_ag_ragged,sub_rs_ragged,multi_pg,alt_default_sub,alt_sub_sub,single_pg,pg_count,late_pg,late_pg_noar,pg_count_ar,ar_many,ag_many,dense_moe",
 ).split(",")
 
 _t0 = time.time()
@@ -514,6 +532,123 @@ def main():
             log(f"  late_pg built and used communicator {len(pgs)}")
 
     run("late_pg", _late_pg)
+
+    # Ablation for late_pg vs pg_count. Those two differ in *two* ways, not one:
+    # when the groups are built, and whether all-reduces are interleaved. These
+    # stages vary one factor at a time.
+    #   late_pg_noar: interleaved creation, no all-reduce
+    #   pg_count_ar:  up-front creation, with the same all-reduce pattern
+    def _late_pg_noar():
+        pgs = []
+        for round_idx in range(NUM_GROUPS):
+            cur = token_counts(round_idx)
+            n = cur[RANK]
+            # existing communicators carry ragged traffic, not all-reduces
+            for pg in pgs:
+                src = torch.randn((n, HIDDEN), dtype=DTYPE, device=dev)
+                outs = [
+                    torch.empty((s, HIDDEN), dtype=DTYPE, device=dev) for s in cur
+                ]
+                dist.all_gather(outs, src, group=pg)
+
+            pg = dist.new_group(
+                ranks=list(range(WORLD)), backend="xccl", timeout=timeout
+            )
+            pgs.append(pg)
+            src = torch.randn((n, HIDDEN), dtype=DTYPE, device=dev)
+            outs = [torch.empty((s, HIDDEN), dtype=DTYPE, device=dev) for s in cur]
+            dist.all_gather(outs, src, group=pg)
+            full = torch.cat(outs, dim=0)
+            out = torch.empty((n, HIDDEN), dtype=DTYPE, device=dev)
+            dist.reduce_scatter(out, list(full.split(cur, dim=0)), group=pg)
+            torch.xpu.synchronize()
+            log(f"  late_pg_noar built and used communicator {len(pgs)}")
+
+    run("late_pg_noar", _late_pg_noar)
+
+    def _pg_count_ar():
+        pgs = [
+            dist.new_group(ranks=list(range(WORLD)), backend="xccl", timeout=timeout)
+            for _ in range(NUM_GROUPS)
+        ]
+        log(f"  built {NUM_GROUPS} communicators up front")
+        for round_idx in range(NUM_GROUPS):
+            cur = token_counts(round_idx)
+            n = cur[RANK]
+
+            # same all-reduce pattern late_pg uses, over the groups that would
+            # have existed by this round
+            dist.all_reduce(
+                torch.randn((max(n, 1), HIDDEN), dtype=DTYPE, device=dev)
+            )
+            for pg in pgs[:round_idx]:
+                dist.all_reduce(
+                    torch.randn((max(n, 1), HIDDEN), dtype=DTYPE, device=dev),
+                    group=pg,
+                )
+
+            pg = pgs[round_idx]
+            src = torch.randn((n, HIDDEN), dtype=DTYPE, device=dev)
+            outs = [torch.empty((s, HIDDEN), dtype=DTYPE, device=dev) for s in cur]
+            dist.all_gather(outs, src, group=pg)
+            full = torch.cat(outs, dim=0)
+            out = torch.empty((n, HIDDEN), dtype=DTYPE, device=dev)
+            dist.reduce_scatter(out, list(full.split(cur, dim=0)), group=pg)
+            torch.xpu.synchronize()
+            log(f"  pg_count_ar used communicator {round_idx + 1}")
+
+    run("pg_count_ar", _pg_count_ar)
+
+    # The ablation above flipped the conclusion: late_pg_noar (interleaved
+    # creation, no all-reduce) passes at 40 groups, while pg_count_ar (all
+    # groups built up front, all-reduces interleaved) hangs at 11. So creation
+    # timing is irrelevant and the all-reduce matters. But dense_moe and
+    # single_pg both all-reduce happily -- on a single communicator. This stage
+    # strips everything else away: N communicators, nothing but all-reduce.
+    def _ar_many():
+        pgs = [
+            dist.new_group(ranks=list(range(WORLD)), backend="xccl", timeout=timeout)
+            for _ in range(NUM_GROUPS)
+        ]
+        log(f"  built {NUM_GROUPS} communicators up front")
+        for it in range(ITERS):
+            for idx, pg in enumerate(pgs):
+                dist.all_reduce(
+                    torch.randn((BASE_TOKENS, HIDDEN), dtype=DTYPE, device=dev),
+                    group=pg,
+                )
+                if it == 0:
+                    torch.xpu.synchronize()
+                    log(f"  all-reduced on communicator {idx + 1}/{NUM_GROUPS}")
+            torch.xpu.synchronize()
+            log(f"  ar_many iter={it}")
+
+    run("ar_many", _ar_many)
+
+    # Control for ar_many: same N communicators, same message size, but an
+    # even all_gather instead of an all-reduce. Tells us whether the fault is
+    # specific to all-reduce or applies to any collective spread over many
+    # communicators.
+    def _ag_many():
+        pgs = [
+            dist.new_group(ranks=list(range(WORLD)), backend="xccl", timeout=timeout)
+            for _ in range(NUM_GROUPS)
+        ]
+        log(f"  built {NUM_GROUPS} communicators up front")
+        for it in range(ITERS):
+            for idx, pg in enumerate(pgs):
+                src = torch.randn((BASE_TOKENS, HIDDEN), dtype=DTYPE, device=dev)
+                out = torch.empty(
+                    (BASE_TOKENS * WORLD, HIDDEN), dtype=DTYPE, device=dev
+                )
+                dist.all_gather_into_tensor(out, src, group=pg)
+                if it == 0:
+                    torch.xpu.synchronize()
+                    log(f"  all-gathered on communicator {idx + 1}/{NUM_GROUPS}")
+            torch.xpu.synchronize()
+            log(f"  ag_many iter={it}")
+
+    run("ag_many", _ag_many)
 
     # Final bisect. moe_loop (ragged all_gather + reduce_scatter, default group,
     # 100 iterations) passes; single_pg fails at the same volume. Communicator

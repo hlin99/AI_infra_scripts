@@ -7,19 +7,25 @@
 # reduce_scatter_tensor) are fine over the CX7 fabric, so this bisects what
 # DP+EP does on top of that, one collective at a time.
 #
-# FINDING: the ragged collectives are innocent. What hangs is building a new
-# oneCCL communicator while the existing ones are already carrying traffic:
+# FINDING: the ragged collectives are innocent. This UT reproduces a separate
+# oneCCL defect -- every communicator doing a scale-out all_reduce reserves its
+# own device-side staging buffer, 1 GiB by default, until the card runs dry:
 #
-#   STAGES=late_pg  NUM_GROUPS=40 ./run_dpep_ut.sh   -> hangs at group 6-10
-#   STAGES=pg_count NUM_GROUPS=40 ./run_dpep_ut.sh   -> PASS
+#   STAGES=ar_many NUM_GROUPS=40 ./run_dpep_ut.sh   -> FAIL at group 30
+#     oneCCL: comm.cpp:896 get_scaleout_device_buf: malloc ... failed
+#   STAGES=ag_many NUM_GROUPS=40 ./run_dpep_ut.sh   -> PASS (all_gather is fine)
+#   CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE=8388608 STAGES=ar_many NUM_GROUPS=40 \
+#     ./run_dpep_ut.sh                             -> PASS
 #
-# Both drive identical ragged collectives on the same number of communicators.
-# The only difference is that pg_count builds them all before any traffic and
-# late_pg interleaves creation with traffic. vLLM's all2all manager is lazily
-# constructed on the first forward pass, which puts DP+EP squarely in the
-# late_pg case -- and 6-10 groups is exactly what DP4/TP1/EP4 creates.
+# CAUTION: an earlier revision of this header blamed the *timing* of communicator
+# creation (late_pg fails, pg_count passes). That was wrong -- the two stages
+# differed in two variables. late_pg_noar (interleaved creation, no all_reduce)
+# PASSES and pg_count_ar (pre-built, with all_reduce) FAILS, so timing is not it.
 #
-# See the module docstring in dpep_ut.py for the full list of ruled-out causes.
+# This does not yet explain the vLLM hang: with the buffer capped at 128 MiB,
+# DP4+EP4 still hangs in profile_run with `Engine reset: engine_class=ccs`.
+#
+# See DPEP_UT_FINDINGS.md and the module docstring in dpep_ut.py for detail.
 #
 # Two topologies, same UT, so the result can be attributed:
 #   MODE=scale_out (default)  N containers, own netns/hostname, one card and
@@ -53,7 +59,7 @@ PATCHED_CCL_LIB="${PATCHED_CCL_LIB:-/root/hlin76/vllm-xpu-patches/oneccl-2022.0.
 TIMEOUT_S="${TIMEOUT_S:-600}"
 
 # UT knobs, forwarded to dpep_ut.py.
-STAGES="${STAGES:-cpu_ar,dev_ar,ag_even,rs_even,ag_list,rs_list,ag_ragged,rs_ragged,moe_loop,sub_ar,sub_ag_even,sub_ag_ragged,sub_rs_ragged,multi_pg,alt_default_sub,alt_sub_sub,single_pg,pg_count,late_pg,dense_moe}"
+STAGES="${STAGES:-cpu_ar,dev_ar,ag_even,rs_even,ag_list,rs_list,ag_ragged,rs_ragged,moe_loop,sub_ar,sub_ag_even,sub_ag_ragged,sub_rs_ragged,multi_pg,alt_default_sub,alt_sub_sub,single_pg,pg_count,late_pg,late_pg_noar,pg_count_ar,ar_many,ag_many,dense_moe}"
 HIDDEN="${HIDDEN:-2048}"
 TOPK="${TOPK:-8}"
 ITERS="${ITERS:-20}"
@@ -69,6 +75,10 @@ CCL_ATL_SHM="${CCL_ATL_SHM:-0}"
 CCL_ZE_IPC_EXCHANGE="${CCL_ZE_IPC_EXCHANGE:-sockets}"
 FI_PROVIDER="${FI_PROVIDER:-tcp}"
 CCL_LOG_LEVEL="${CCL_LOG_LEVEL:-warn}"
+# Each communicator allocates its own device-side staging buffer for scale-out
+# collectives; these cap it. Empty means "leave oneCCL at its default".
+CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE="${CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE:-}"
+CCL_SYCL_SCALEOUT_BUF_ALLOC_MODE="${CCL_SYCL_SCALEOUT_BUF_ALLOC_MODE:-}"
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 UT_PY="${SCRIPT_DIR}/dpep_ut.py"
@@ -109,6 +119,12 @@ common_env=(
     -e FI_PROVIDER="${FI_PROVIDER}"
     -e FI_PROVIDER_PATH=/opt/venv/lib
 )
+if [[ -n "${CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE}" ]]; then
+    common_env+=(-e CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE="${CCL_SYCL_SCALEOUT_DEVICE_BUF_SIZE}")
+fi
+if [[ -n "${CCL_SYCL_SCALEOUT_BUF_ALLOC_MODE}" ]]; then
+    common_env+=(-e CCL_SYCL_SCALEOUT_BUF_ALLOC_MODE="${CCL_SYCL_SCALEOUT_BUF_ALLOC_MODE}")
+fi
 
 if [[ "${MODE}" == "scale_out" ]]; then
     MASTER="${ip_list[0]%/*}"
