@@ -7,7 +7,7 @@
 # clients still see :9000..:9007.
 #
 # Operating procedure (2 commands total):
-#   host B:  1Docker_InternalLB/start.sh
+#   host B:  1Docker_8XPU_DP8TP1EP8/internal_lb/start.sh
 #   host A:  2Host_DP16_HTTP/start.sh
 #
 # This script brings up the local backend itself and waits for the remote one.
@@ -51,10 +51,10 @@ for backend in "${backend_list[@]}"; do
     fi
     if is_local "${backend}" && [[ "${SKIP_LOCAL}" != "1" ]]; then
         printf 'starting local backend %s\n' "${backend}"
-        PORT="${backend##*:}" bash "${SCRIPT_DIR}/../1Docker_InternalLB/start.sh"
+        PORT="${backend##*:}" bash "${SCRIPT_DIR}/../1Docker_8XPU_DP8TP1EP8/internal_lb/start.sh"
         continue
     fi
-    printf 'waiting for %s (run 1Docker_InternalLB/start.sh there)\n' "${backend}"
+    printf 'waiting for %s (run 1Docker_8XPU_DP8TP1EP8/internal_lb/start.sh there)\n' "${backend}"
     deadline=$((SECONDS + REMOTE_TIMEOUT_S))
     until is_healthy "${backend}"; do
         if [[ "${SECONDS}" -ge "${deadline}" ]]; then
