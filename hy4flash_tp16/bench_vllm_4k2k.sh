@@ -41,6 +41,7 @@ exec /opt/gfx-deps/venv/bin/python -I -m vllm.entrypoints.cli.main bench serve \
     --random-input-len "$input_len" \
     --random-output-len "$output_len" \
     --random-range-ratio 0 \
+    --num-warmups 1 \
     --num-prompts 1 \
     --max-concurrency 64 \
     --request-rate inf \
