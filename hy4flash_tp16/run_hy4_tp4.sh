@@ -9,7 +9,7 @@ fi
 source /opt/gfx-deps/env.sh
 
 unset PYTHONPATH
-export ZE_AFFINITY_MASK=3,4,5,6
+export ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK:-0,1,2,3}
 export VLLM_PLUGINS=
 
 export VLLM_XPU_ENABLE_XPU_GRAPH=1
@@ -38,11 +38,21 @@ fi
 
 echo "HY4 TP4: $mode"
 
+MODEL=/mnt/disk3/hf_models/Hy4-preview-FP8-20L
+MODEL=/mnt/disk3/hf_models/Qwen3-8B
+
+attention_args=()
+model_name=${MODEL##*/}
+if [[ "${model_name,,}" == qwen* ]]; then
+    attention_args=(--attention-backend TRITON_ATTN)
+fi
+
 exec /opt/gfx-deps/venv/bin/python -I -m vllm.entrypoints.cli.main serve \
-    /mnt/disk3/hf_models/Hy4-preview-FP8-20L \
+    "$MODEL" \
+    "${attention_args[@]}" \
     --served-model-name hy4 \
     --host 127.0.0.1 --port 8000 \
     --tensor-parallel-size 4 \
     --gpu-memory-utilization 0.6 \
-    --max-model-len 4096 \
-    --max-num-seqs 4
+    --max-model-len 8192 \
+    --max-num-seqs 128
